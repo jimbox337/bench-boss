@@ -2,7 +2,9 @@
 
 Source: https://api.nhle.com/stats/rest/en/{skater|goalie|team}/{report}?isGame=true
 These are the same public, unauthenticated endpoints the NHL.com stats pages use.
-Requests are throttled and windowed (the API caps a query at 10,000 rows).
+Requests are throttled and windowed (the API caps a query at 10,000 rows), and each
+window is read page by page: since Nov 19, 2026 the API has ignored limit=-1 and returned at most
+PAGE_SIZE rows per response, so a window is complete only once every page is in.
 
 Incremental behaviour:
   * Each (report, season, window) fetch is recorded in data/manifest.json with its
@@ -37,6 +39,7 @@ from .paths import MANIFEST_PATH, RAW_DIR
 
 BASE = "https://api.nhle.com/stats/rest/en"
 WINDOW_DAYS = 10
+PAGE_SIZE = 100
 FINAL_AFTER_DAYS = 3
 REQUEST_DELAY_S = 0.4
 USER_AGENT = "BenchBoss-research/1.0 (non-commercial historical analysis)"
@@ -48,6 +51,7 @@ class Report:
     path: str          # REST path
     key: tuple[str, ...]
     columns: tuple[str, ...]
+    sort: tuple[str, ...] = ("gameId", "playerId")  # stable order so pages never overlap
 
 
 REPORTS: tuple[Report, ...] = (
@@ -73,7 +77,7 @@ REPORTS: tuple[Report, ...] = (
         "gameId", "gameDate", "teamId", "teamFullName", "opponentTeamAbbrev", "homeRoad",
         "goalsFor", "goalsAgainst", "shotsForPerGame", "shotsAgainstPerGame", "wins",
         "losses", "otLosses", "powerPlayPct", "penaltyKillPct",
-    )),
+    ), sort=("gameId", "teamId")),
 )
 
 
@@ -96,12 +100,18 @@ def windows(start: dt.date, end: dt.date, size: int = WINDOW_DAYS) -> list[tuple
     return out
 
 
-def build_url(report: Report, season: str, start: dt.date, end: dt.date) -> str:
+def build_url(report: Report, season: str, start: dt.date, end: dt.date,
+              offset: int = 0, page_size: int = PAGE_SIZE) -> str:
     expression = (
         f'seasonId={season} and gameTypeId=2 and gameDate>="{start.isoformat()}" '
         f'and gameDate<="{end.isoformat()}"'
     )
-    return f"{BASE}/{report.path}?isAggregate=false&isGame=true&limit=-1&cayenneExp={quote(expression)}"
+    sort = json.dumps([{"property": prop, "direction": "ASC"} for prop in report.sort],
+                      separators=(",", ":"))
+    return (
+        f"{BASE}/{report.path}?isAggregate=false&isGame=true"
+        f"&start={offset}&limit={page_size}&sort={quote(sort)}&cayenneExp={quote(expression)}"
+    )
 
 
 def fetch_json(session: requests.Session, url: str, retries: int = 4) -> dict[str, Any]:
@@ -119,6 +129,32 @@ def fetch_json(session: requests.Session, url: str, retries: int = 4) -> dict[st
         time.sleep(delay)
         delay *= 2
     raise RuntimeError(f"Failed after {retries} attempts: {url}")
+
+
+def fetch_window(session: requests.Session, report: Report, season: str,
+                 start: dt.date, end: dt.date, window_id: str) -> tuple[list[dict[str, Any]], int]:
+    """Read every page of one window. Returns (rows, requests made)."""
+    rows: list[dict[str, Any]] = []
+    total: int | None = None
+    pages = 0
+    while total is None or len(rows) < total:
+        payload = fetch_json(session, build_url(report, season, start, end, offset=len(rows)))
+        pages += 1
+        page = payload.get("data", [])
+        total = payload.get("total", len(rows) + len(page))
+        if total >= 10_000:
+            raise RuntimeError(f"Window {window_id} has {total} rows (API cap is 10,000); reduce WINDOW_DAYS")
+        if not page:
+            break
+        rows.extend(page)
+        if len(rows) < total:
+            time.sleep(REQUEST_DELAY_S)
+    if len(rows) != total:
+        raise RuntimeError(f"Window {window_id} incomplete ({len(rows)}/{total} rows after {pages} pages)")
+    distinct = {tuple(row.get(k) for k in report.key) for row in rows}
+    if len(distinct) != len(rows):
+        raise RuntimeError(f"Window {window_id} pages overlapped ({len(distinct)} distinct of {len(rows)} rows)")
+    return rows, pages
 
 
 def load_manifest() -> dict[str, Any]:
@@ -192,13 +228,8 @@ def collect(seasons: list[str], force: bool = False, today: dt.date | None = Non
                 is_final = (today - w_end).days > FINAL_AFTER_DAYS
                 if record and record.get("final") and not force:
                     continue
-                url = build_url(report, season, w_start, w_end)
-                payload = fetch_json(session, url)
-                requests_made += 1
-                rows = payload.get("data", [])
-                total = payload.get("total", len(rows))
-                if total >= 10_000 or len(rows) < total:
-                    raise RuntimeError(f"Window {window_id} truncated ({len(rows)}/{total}); reduce WINDOW_DAYS")
+                rows, pages = fetch_window(session, report, season, w_start, w_end, window_id)
+                requests_made += pages
                 if rows:
                     window_frame = pd.DataFrame(rows)
                     keep = [c for c in report.columns if c in window_frame.columns]

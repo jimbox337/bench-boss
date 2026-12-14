@@ -3,7 +3,8 @@ import datetime as dt
 import pandas as pd
 import pytest
 
-from benchboss_ml.collect import REPORTS, build_url, merge_rows, season_bounds, windows
+from benchboss_ml import collect
+from benchboss_ml.collect import REPORTS, build_url, fetch_window, merge_rows, season_bounds, windows
 from benchboss_ml.train import Split, choose_split, goalie_baseline, nb_dispersion, promotion_gate
 
 
@@ -31,8 +32,40 @@ def test_merge_rows_deduplicates_on_natural_key_newest_wins():
 
 def test_build_url_is_regular_season_and_windowed():
     url = build_url(REPORTS[0], "20242025", dt.date(2024, 11, 1), dt.date(2024, 11, 10))
-    assert "isGame=true" in url and "limit=-1" in url
+    assert "isGame=true" in url and "start=0" in url and "limit=100" in url
     assert "gameTypeId%3D2" in url and "2024-11-10" in url
+    assert "playerId" in url  # stable sort, so pages can't overlap
+
+
+class _FakeApi:
+    """Serves `total` rows PAGE_SIZE at a time, like the NHL stats API since Nov 2026."""
+
+    def __init__(self, total):
+        self.rows = [{"gameId": 1 + i // 40, "playerId": i} for i in range(total)]
+        self.urls = []
+
+    def __call__(self, session, url):
+        self.urls.append(url)
+        start = int(url.split("start=")[1].split("&")[0])
+        return {"data": self.rows[start:start + collect.PAGE_SIZE], "total": len(self.rows)}
+
+
+def test_fetch_window_reads_every_page(monkeypatch):
+    api = _FakeApi(total=2628)
+    monkeypatch.setattr(collect, "fetch_json", api)
+    monkeypatch.setattr(collect, "REQUEST_DELAY_S", 0)
+    rows, pages = fetch_window(None, REPORTS[0], "20262027", dt.date(2026, 11, 14), dt.date(2026, 11, 23), "w")
+    assert len(rows) == 2628 and pages == 27
+    assert len({r["playerId"] for r in rows}) == 2628
+
+
+def test_fetch_window_rejects_overlapping_pages(monkeypatch):
+    api = _FakeApi(total=250)
+    api.rows[150] = api.rows[50]  # simulate an unstable order that repeats a row
+    monkeypatch.setattr(collect, "fetch_json", api)
+    monkeypatch.setattr(collect, "REQUEST_DELAY_S", 0)
+    with pytest.raises(RuntimeError, match="overlapped"):
+        fetch_window(None, REPORTS[0], "20262027", dt.date(2026, 11, 14), dt.date(2026, 11, 23), "w")
 
 
 def test_split_is_chronological_and_keeps_live_season_out():
